@@ -42,7 +42,6 @@ export const tasks: DownloadTask[] = [];
 
 let tasksDirty = false;
 let tasksTimer: NodeJS.Timeout | null = null;
-let saveSettingsTimer: NodeJS.Timeout | null = null;
 
 export function initStore(): void {
   ensureBaseDirs();
@@ -131,8 +130,8 @@ export function clamp(n: number, min: number, max: number): number {
 
 export function saveSettings(patch: Partial<AppSettings>): AppSettings {
   settings = normalizeSettings({ ...settings, ...patch } as Partial<AppSettings> & Record<string, unknown>);
-  if (saveSettingsTimer) clearTimeout(saveSettingsTimer);
-  saveSettingsTimer = setTimeout(writeSettingsNow, 200);
+  // 立即落盘：不再延迟 200ms，避免保存后立刻重启/被杀进程时丢配置
+  writeSettingsNow();
   return settings;
 }
 
@@ -140,6 +139,12 @@ function writeSettingsNow(): void {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(configPath, JSON.stringify(settings, null, 2), 'utf-8');
+    // 飞牛 ACL 下新文件权限可能异常，显式保证可读
+    try {
+      fs.chmodSync(configPath, 0o644);
+    } catch {
+      // 忽略
+    }
   } catch (err) {
     console.error('[store] 保存配置失败', err);
   }

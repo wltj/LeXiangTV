@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Film, Layers, Loader2, Search, Server, Sparkles, Tv, Zap } from 'lucide-react';
-import type { SearchEvent, SearchItem } from '../../../shared/types.ts';
+import type { MediaMeta, SearchEvent, SearchItem } from '../../../shared/types.ts';
 import { useSettings, useToast } from '../state.tsx';
-import { appUrl } from '../api.ts';
+import { api, appUrl, humanBytes } from '../api.ts';
 import { DetailModal } from '../components/DetailModal.tsx';
 
 export function SearchPage() {
@@ -276,13 +276,66 @@ function Feature({ icon, title, desc }: { icon: React.ReactNode; title: string; 
   );
 }
 
+const META_CONCURRENCY = 3;
+let metaActive = 0;
+const metaQueue: Array<() => void> = [];
+
+/** 限制并发探测数量，避免一次搜索打爆采集站 */
+function withMetaSlot<T>(fn: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const run = () => {
+      metaActive += 1;
+      fn()
+        .then(resolve, reject)
+        .finally(() => {
+          metaActive -= 1;
+          const next = metaQueue.shift();
+          if (next) next();
+        });
+    };
+    if (metaActive < META_CONCURRENCY) run();
+    else metaQueue.push(run);
+  });
+}
+
 function PosterCard({ item, onOpen }: { item: SearchItem; onOpen: () => void }) {
   const [src, setSrc] = useState(item.pic ? appUrl(`/api/img?url=${encodeURIComponent(item.pic)}`) : '');
   const [broken, setBroken] = useState(!item.pic);
   const [triedDirect, setTriedDirect] = useState(false);
+  const [meta, setMeta] = useState<MediaMeta | null>(null);
+  const [metaState, setMetaState] = useState<'idle' | 'loading' | 'done'>('idle');
+  const cardRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const el = cardRef.current;
+    if (!el) return;
+    let alive = true;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((e) => e.isIntersecting)) return;
+        io.disconnect();
+        setMetaState('loading');
+        const q = `/api/meta?site=${encodeURIComponent(item.key)}&id=${encodeURIComponent(item.vodId)}&remark=${encodeURIComponent(item.remarks ?? '')}`;
+        withMetaSlot(() => api<MediaMeta>(q))
+          .then((m) => {
+            if (alive && m.ok) setMeta(m);
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            if (alive) setMetaState('done');
+          });
+      },
+      { rootMargin: '240px' },
+    );
+    io.observe(el);
+    return () => {
+      alive = false;
+      io.disconnect();
+    };
+  }, [item.key, item.vodId, item.remarks]);
 
   return (
-    <button className="group animate-fade-up text-left" onClick={onOpen}>
+    <button ref={cardRef} className="group animate-fade-up text-left" onClick={onOpen}>
       <div className="relative aspect-[2/3] overflow-hidden rounded-xl border border-white/[0.06] bg-white/[0.03] shadow-lg shadow-black/20">
         {!broken && src ? (
           <img
@@ -326,6 +379,26 @@ function PosterCard({ item, onOpen }: { item: SearchItem; onOpen: () => void }) 
           {item.siteName}
           {item.year ? ` · ${item.year}` : ''}
           {item.typeName ? ` · ${item.typeName}` : ''}
+        </div>
+        <div className="mt-1 flex h-4 items-center gap-1.5 text-[10px] leading-none">
+          {meta?.quality ? (
+            <span className="rounded bg-emerald-400/15 px-1.5 py-[3px] font-medium text-emerald-300">
+              {meta.quality}
+            </span>
+          ) : meta?.sizeBytes && meta?.duration ? (
+            <span className="text-slate-500">
+              ≈{((meta.sizeBytes * 8) / meta.duration / 1e6).toFixed(1)}Mbps
+            </span>
+          ) : null}
+          {meta?.sizeBytes ? (
+            <span className="text-slate-500">
+              {meta.estimated ? '≈' : ''}
+              {humanBytes(meta.sizeBytes)}
+            </span>
+          ) : metaState === 'loading' ? (
+            <span className="text-slate-600">探测中…</span>
+          ) : null}
+          {meta?.encrypted ? <span className="text-amber-300/60">AES</span> : null}
         </div>
       </div>
     </button>

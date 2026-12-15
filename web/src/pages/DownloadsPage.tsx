@@ -133,7 +133,7 @@ export function DownloadsPage({
     await Promise.all(
       ids.map(async (id) => {
         try {
-          await api(`/api/tasks/${id}?file=${bulkDeleteFile ? '1' : '0'}`, { method: 'DELETE' });
+          await api(`/api/tasks/${id}/delete?file=${bulkDeleteFile ? '1' : '0'}`, { method: 'POST' });
           ok++;
         } catch {
           fail++;
@@ -160,7 +160,7 @@ export function DownloadsPage({
     if (!toDelete) return;
     setDeleting(true);
     try {
-      await api(`/api/tasks/${toDelete.id}?file=${deleteFile ? '1' : '0'}`, { method: 'DELETE' });
+      await api(`/api/tasks/${toDelete.id}/delete?file=${deleteFile ? '1' : '0'}`, { method: 'POST' });
       toast.success(deleteFile ? '任务与文件已删除' : '任务记录已删除');
       setToDelete(null);
     } catch (e) {

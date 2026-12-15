@@ -3,11 +3,11 @@ import fs from 'node:fs';
 import net from 'node:net';
 import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
-import type { AppSettings, CreateTaskInput, SearchEvent } from '../shared/types.ts';
+import type { AppSettings, CreateTaskInput, MediaMeta, SearchEvent } from '../shared/types.ts';
 import { DATA_DIR, ROOTS, listDirs, makeDir, resolveInRoot } from './paths.ts';
 import { settings, saveSettings, tasks, getPresets, bus } from './store.ts';
 import { getDetail, loadSites, siteHeaders, streamSearch, testSource, suggestedReferer, getSite } from './tvbox.ts';
-import { probeUrl } from './hls.ts';
+import { probeUrl, qualityLabel } from './hls.ts';
 import {
   createTasks,
   deleteTask,
@@ -20,6 +20,15 @@ import {
 } from './downloader.ts';
 import { cancelImportJob, getImportJob, startImport } from './importer.ts';
 import { fetchRaw } from './http.ts';
+
+/** 分辨率优先，其次从备注里找 1080P 这类字样 */
+function guessQuality(resolution: string, bandwidth: number, remark: string): string {
+  const label = qualityLabel(resolution, bandwidth);
+  if (label) return label;
+  const m = /(2160|1080|720|480|360)\s*[pP]/.exec(remark || '');
+  if (m) return `${m[1]}P`;
+  return '';
+}
 
 export function createApp(): Express {
   const app = express();
@@ -60,12 +69,16 @@ export function createApp(): Express {
     });
   });
 
-  app.put('/api/settings', (req, res) => {
-    const patch = req.body as Partial<AppSettings>;
+  const updateSettings = (req: Request, res: Response) => {
+    const patch = (req.body ?? {}) as Partial<AppSettings>;
     const next = saveSettings(patch);
+    console.log(`[settings] 已保存 defaultRoot=${next.defaultRoot} defaultSubdir=${JSON.stringify(next.defaultSubdir)}`);
     void loadSites(true).catch(() => undefined);
     res.json(next);
-  });
+  };
+  // PUT 保留兼容；飞牛统一网关对 PUT 转发不可靠（会返回 200 文本），前端改用 POST
+  app.put('/api/settings', updateSettings);
+  app.post('/api/settings', updateSettings);
 
   app.get('/api/presets', (_req, res) => {
     res.json({ presets: getPresets() });
@@ -199,6 +212,72 @@ export function createApp(): Express {
     }
   });
 
+  // 搜索结果卡片用：取该影片首条 m3u8，返回清晰度与估算体积（带 10 分钟缓存）
+  const metaCache = new Map<string, { at: number; value: MediaMeta }>();
+  const META_TTL = 10 * 60 * 1000;
+
+  app.get('/api/meta', async (req, res) => {
+    const site = String(req.query.site ?? '');
+    const id = String(req.query.id ?? '');
+    const remark = String(req.query.remark ?? '');
+    if (!site || !id) {
+      res.status(400).json({ error: '缺少站点或影片 id' });
+      return;
+    }
+    const fail = (error: string): MediaMeta => ({
+      ok: false,
+      quality: '',
+      resolution: '',
+      sizeBytes: null,
+      estimated: false,
+      duration: null,
+      segments: 0,
+      encrypted: false,
+      error,
+    });
+
+    const cacheKey = `${site}|${id}`;
+    const hit = metaCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < META_TTL) {
+      res.json(hit.value);
+      return;
+    }
+
+    try {
+      const detail = await getDetail(site, id);
+      const lines = detail.lines ?? [];
+      const line =
+        lines.find((l) => l.episodes?.[0] && /\.m3u8(\?|$)/i.test(l.episodes[0].url)) ??
+        lines.find((l) => l.episodes?.[0] && /^https?:\/\//i.test(l.episodes[0].url));
+      const first = line?.episodes?.[0];
+      if (!first || !/^https?:\/\//i.test(first.url)) {
+        res.json(fail('该影片没有可探测的直链'));
+        return;
+      }
+      const siteInfo = await getSite(site);
+      const headers = siteInfo ? siteHeaders(siteInfo) : { 'User-Agent': settings.userAgent };
+      const ref = String(detail.referer || '') || suggestedReferer(siteInfo);
+      if (ref) headers.Referer = ref;
+      const probe = await probeUrl(first.url, headers, { skipSniff: true });
+      const top = probe.variants?.[0];
+      const meta: MediaMeta = {
+        ok: true,
+        quality: guessQuality(top?.resolution ?? '', top?.bandwidth ?? 0, remark),
+        resolution: top?.resolution ?? '',
+        sizeBytes: probe.bytes ?? null,
+        estimated: true,
+        duration: probe.duration,
+        segments: probe.segments,
+        encrypted: probe.encrypted,
+      };
+      if (metaCache.size >= 500) metaCache.clear();
+      metaCache.set(cacheKey, { at: Date.now(), value: meta });
+      res.json(meta);
+    } catch (err) {
+      res.json(fail((err as Error)?.message || '探测失败'));
+    }
+  });
+
   app.get('/api/img', async (req, res) => {
     const raw = String(req.query.url ?? '');
     if (!raw || !/^https?:\/\//i.test(raw)) {
@@ -268,11 +347,14 @@ export function createApp(): Express {
     res.json({ ok: true });
   });
 
-  app.delete('/api/tasks/:id', async (req, res) => {
+  const deleteTaskHandler = async (req: Request, res: Response) => {
     const deleteFile = String(req.query.file ?? '') === '1';
-    await deleteTask(req.params.id, deleteFile);
+    await deleteTask(String(req.params.id), deleteFile);
     res.json({ ok: true });
-  });
+  };
+  app.delete('/api/tasks/:id', deleteTaskHandler);
+  // 同上的网关兼容：DELETE 不可靠，前端改用 POST 别名
+  app.post('/api/tasks/:id/delete', deleteTaskHandler);
 
   app.get('/api/fs', async (req, res) => {
     const root = String(req.query.root ?? ROOTS[0] ?? '');

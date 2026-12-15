@@ -10,6 +10,7 @@ export function appUrl(path: string): string {
 
 export async function api<T = unknown>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(appUrl(path), {
+    credentials: 'same-origin',
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -18,16 +19,21 @@ export async function api<T = unknown>(path: string, init?: RequestInit): Promis
   });
   const text = await res.text();
   let data: Record<string, unknown> = {};
+  let jsonOk = true;
   if (text) {
     try {
       data = JSON.parse(text) as Record<string, unknown>;
     } catch {
-      data = {};
+      jsonOk = false;
     }
   }
   if (!res.ok) {
     const msg = typeof data.error === 'string' ? data.error : `请求失败 (${res.status})`;
     throw new Error(msg);
+  }
+  // 飞牛网关拦截时会返回 HTTP 200 的纯文本（如 "invalid token"），绝不能当成功
+  if (!jsonOk) {
+    throw new Error(`接口返回异常（HTTP ${res.status}）：${text.trim().slice(0, 80)}`);
   }
   return data as T;
 }

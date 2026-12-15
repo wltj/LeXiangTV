@@ -38,7 +38,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     setSaving(true);
     try {
       const next = await api<AppSettings>('/api/settings', {
-        method: 'PUT',
+        method: 'POST',
         body: JSON.stringify(patch),
       });
       setSettings((prev) => (prev ? { ...prev, ...next } : prev));

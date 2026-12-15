@@ -24796,7 +24796,6 @@ var settings = defaultSettings();
 var tasks = [];
 var tasksDirty = false;
 var tasksTimer = null;
-var saveSettingsTimer = null;
 function initStore() {
   ensureBaseDirs();
   try {
@@ -24870,14 +24869,17 @@ function clamp(n, min, max) {
 }
 function saveSettings(patch) {
   settings = normalizeSettings({ ...settings, ...patch });
-  if (saveSettingsTimer) clearTimeout(saveSettingsTimer);
-  saveSettingsTimer = setTimeout(writeSettingsNow, 200);
+  writeSettingsNow();
   return settings;
 }
 function writeSettingsNow() {
   try {
     fs2.mkdirSync(DATA_DIR, { recursive: true });
     fs2.writeFileSync(configPath, JSON.stringify(settings, null, 2), "utf-8");
+    try {
+      fs2.chmodSync(configPath, 420);
+    } catch {
+    }
   } catch (err) {
     console.error("[store] \u4FDD\u5B58\u914D\u7F6E\u5931\u8D25", err);
   }
@@ -25715,7 +25717,72 @@ async function buildPlan(url, variantIndex, headers) {
     encrypted: info.encrypted
   };
 }
-async function probeUrl(url, headers) {
+function qualityLabel(resolution, bandwidth = 0) {
+  const m = /(\d+)\s*[x\u00d7]\s*(\d+)/.exec(resolution || "");
+  const w = m ? Number(m[1]) : 0;
+  const h = m ? Number(m[2]) : 0;
+  const side = w && h ? Math.min(w, h) : h || w;
+  if (side >= 2e3) return "4K";
+  if (side >= 1e3) return "1080P";
+  if (side >= 700) return "720P";
+  if (side >= 460) return "480P";
+  if (side >= 340) return "360P";
+  if (side > 0) return `${side}P`;
+  if (bandwidth > 0) return `${Math.round(bandwidth / 1e3)}Kbps`;
+  return "";
+}
+async function fetchSegmentSize(url, headers) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8e3);
+  try {
+    const res = await fetch(url, { method: "HEAD", headers, redirect: "follow", signal: controller.signal });
+    if (res.ok) {
+      const len = Number(res.headers.get("content-length"));
+      if (len > 0) return len;
+    }
+  } catch {
+  } finally {
+    clearTimeout(timer);
+  }
+  const controller2 = new AbortController();
+  const timer2 = setTimeout(() => controller2.abort(), 8e3);
+  try {
+    const res = await fetch(url, {
+      headers: { ...headers, Range: "bytes=0-0" },
+      redirect: "follow",
+      signal: controller2.signal
+    });
+    const range = res.headers.get("content-range") ?? "";
+    const m = /\/(\d+)\s*$/.exec(range);
+    if (m) return Number(m[1]);
+    const len = Number(res.headers.get("content-length"));
+    if (res.ok && len > 0) return len;
+  } catch {
+  } finally {
+    clearTimeout(timer2);
+  }
+  return null;
+}
+async function estimateSize(segments, headers, duration, bandwidth) {
+  if (segments.length && duration > 0) {
+    const picks = segments.length > 2 ? [segments[0], segments[Math.floor(segments.length / 2)]] : [segments[0]];
+    let bytes = 0;
+    let covered = 0;
+    for (const seg of picks) {
+      if (!(seg.duration > 0)) continue;
+      const size = await fetchSegmentSize(seg.url, headers);
+      if (size && size > 0) {
+        bytes += size;
+        covered += seg.duration;
+      }
+    }
+    if (bytes > 0 && covered > 0) return Math.round(bytes / covered * duration);
+  }
+  if (bandwidth > 0 && duration > 0) return Math.round(bandwidth / 8 * duration);
+  return null;
+}
+async function probeUrl(url, headers, opts = {}) {
+  if (opts.skipSniff && /\.m3u8(\?|$)/i.test(url)) return probeHls(url, headers);
   const contentType = await sniffContentType(url, headers);
   const looksHls = /\.m3u8(\?|$)/i.test(url) || /mpegurl|x-mpegurl/i.test(contentType);
   if (looksHls) return probeHls(url, headers);
@@ -25744,16 +25811,21 @@ async function probeHls(url, headers) {
     const top = master.variants[0];
     const media = await fetchPlaylist(top.url, headers);
     const info2 = parseMedia(media.text, media.finalUrl);
+    const duration2 = info2.segments.reduce((s, x) => s + x.duration, 0);
+    const bytes2 = await estimateSize(info2.segments, headers, duration2, top.bandwidth);
     return {
       kind: "hls",
       isMaster: true,
       variants: master.variants,
-      duration: info2.segments.reduce((s, x) => s + x.duration, 0),
+      duration: duration2,
       segments: info2.segments.length,
-      encrypted: info2.encrypted
+      encrypted: info2.encrypted,
+      bytes: bytes2
     };
   }
   const info = parseMedia(first.text, first.finalUrl);
+  const duration = info.segments.reduce((s, x) => s + x.duration, 0);
+  const bytes = await estimateSize(info.segments, headers, duration, 0);
   return {
     kind: "hls",
     isMaster: false,
@@ -25766,9 +25838,10 @@ async function probeHls(url, headers) {
         url: first.finalUrl
       }
     ],
-    duration: info.segments.reduce((s, x) => s + x.duration, 0),
+    duration,
     segments: info.segments.length,
-    encrypted: info.encrypted
+    encrypted: info.encrypted,
+    bytes
   };
 }
 async function sniffContentType(url, headers) {
@@ -26714,6 +26787,13 @@ function cancelImportJob(id) {
 }
 
 // server/routes.ts
+function guessQuality(resolution, bandwidth, remark) {
+  const label = qualityLabel(resolution, bandwidth);
+  if (label) return label;
+  const m = /(2160|1080|720|480|360)\s*[pP]/.exec(remark || "");
+  if (m) return `${m[1]}P`;
+  return "";
+}
 function createApp() {
   const app2 = (0, import_express.default)();
   app2.disable("x-powered-by");
@@ -26748,12 +26828,15 @@ function createApp() {
       }
     });
   });
-  app2.put("/api/settings", (req, res) => {
-    const patch = req.body;
+  const updateSettings = (req, res) => {
+    const patch = req.body ?? {};
     const next = saveSettings(patch);
+    console.log(`[settings] \u5DF2\u4FDD\u5B58 defaultRoot=${next.defaultRoot} defaultSubdir=${JSON.stringify(next.defaultSubdir)}`);
     void loadSites(true).catch(() => void 0);
     res.json(next);
-  });
+  };
+  app2.put("/api/settings", updateSettings);
+  app2.post("/api/settings", updateSettings);
   app2.get("/api/presets", (_req, res) => {
     res.json({ presets: getPresets() });
   });
@@ -26874,6 +26957,65 @@ function createApp() {
       res.status(502).json({ error: err?.message || "\u63A2\u6D4B\u5931\u8D25" });
     }
   });
+  const metaCache = /* @__PURE__ */ new Map();
+  const META_TTL = 10 * 60 * 1e3;
+  app2.get("/api/meta", async (req, res) => {
+    const site = String(req.query.site ?? "");
+    const id = String(req.query.id ?? "");
+    const remark = String(req.query.remark ?? "");
+    if (!site || !id) {
+      res.status(400).json({ error: "\u7F3A\u5C11\u7AD9\u70B9\u6216\u5F71\u7247 id" });
+      return;
+    }
+    const fail = (error) => ({
+      ok: false,
+      quality: "",
+      resolution: "",
+      sizeBytes: null,
+      estimated: false,
+      duration: null,
+      segments: 0,
+      encrypted: false,
+      error
+    });
+    const cacheKey2 = `${site}|${id}`;
+    const hit = metaCache.get(cacheKey2);
+    if (hit && Date.now() - hit.at < META_TTL) {
+      res.json(hit.value);
+      return;
+    }
+    try {
+      const detail = await getDetail(site, id);
+      const lines = detail.lines ?? [];
+      const line = lines.find((l) => l.episodes?.[0] && /\.m3u8(\?|$)/i.test(l.episodes[0].url)) ?? lines.find((l) => l.episodes?.[0] && /^https?:\/\//i.test(l.episodes[0].url));
+      const first = line?.episodes?.[0];
+      if (!first || !/^https?:\/\//i.test(first.url)) {
+        res.json(fail("\u8BE5\u5F71\u7247\u6CA1\u6709\u53EF\u63A2\u6D4B\u7684\u76F4\u94FE"));
+        return;
+      }
+      const siteInfo = await getSite(site);
+      const headers = siteInfo ? siteHeaders(siteInfo) : { "User-Agent": settings.userAgent };
+      const ref = String(detail.referer || "") || suggestedReferer(siteInfo);
+      if (ref) headers.Referer = ref;
+      const probe = await probeUrl(first.url, headers, { skipSniff: true });
+      const top = probe.variants?.[0];
+      const meta = {
+        ok: true,
+        quality: guessQuality(top?.resolution ?? "", top?.bandwidth ?? 0, remark),
+        resolution: top?.resolution ?? "",
+        sizeBytes: probe.bytes ?? null,
+        estimated: true,
+        duration: probe.duration,
+        segments: probe.segments,
+        encrypted: probe.encrypted
+      };
+      if (metaCache.size >= 500) metaCache.clear();
+      metaCache.set(cacheKey2, { at: Date.now(), value: meta });
+      res.json(meta);
+    } catch (err) {
+      res.json(fail(err?.message || "\u63A2\u6D4B\u5931\u8D25"));
+    }
+  });
   app2.get("/api/img", async (req, res) => {
     const raw = String(req.query.url ?? "");
     if (!raw || !/^https?:\/\//i.test(raw)) {
@@ -26936,11 +27078,13 @@ function createApp() {
     await retryTask(req.params.id, Boolean(req.body?.fresh));
     res.json({ ok: true });
   });
-  app2.delete("/api/tasks/:id", async (req, res) => {
+  const deleteTaskHandler = async (req, res) => {
     const deleteFile = String(req.query.file ?? "") === "1";
-    await deleteTask(req.params.id, deleteFile);
+    await deleteTask(String(req.params.id), deleteFile);
     res.json({ ok: true });
-  });
+  };
+  app2.delete("/api/tasks/:id", deleteTaskHandler);
+  app2.post("/api/tasks/:id/delete", deleteTaskHandler);
   app2.get("/api/fs", async (req, res) => {
     const root = String(req.query.root ?? ROOTS[0] ?? "");
     const rel = String(req.query.path ?? "");

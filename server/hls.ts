@@ -262,7 +262,88 @@ export async function buildPlan(
   };
 }
 
-export async function probeUrl(url: string, headers: Record<string, string>): Promise<ProbeResult> {
+/** 把 1920x1080 这类分辨率归一化成 1080P 短标签 */
+export function qualityLabel(resolution: string, bandwidth = 0): string {
+  const m = /(\d+)\s*[x\u00d7]\s*(\d+)/.exec(resolution || '');
+  const w = m ? Number(m[1]) : 0;
+  const h = m ? Number(m[2]) : 0;
+  // 竖屏视频（如 720x1280 短剧）按短边算，才符合 720P 的习惯叫法
+  const side = w && h ? Math.min(w, h) : h || w;
+  if (side >= 2000) return '4K';
+  if (side >= 1000) return '1080P';
+  if (side >= 700) return '720P';
+  if (side >= 460) return '480P';
+  if (side >= 340) return '360P';
+  if (side > 0) return `${side}P`;
+  if (bandwidth > 0) return `${Math.round(bandwidth / 1000)}Kbps`;
+  return '';
+}
+
+async function fetchSegmentSize(url: string, headers: Record<string, string>): Promise<number | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(url, { method: 'HEAD', headers, redirect: 'follow', signal: controller.signal });
+    if (res.ok) {
+      const len = Number(res.headers.get('content-length'));
+      if (len > 0) return len;
+    }
+  } catch {
+    // HEAD 不被支持，退回 Range 请求
+  } finally {
+    clearTimeout(timer);
+  }
+  const controller2 = new AbortController();
+  const timer2 = setTimeout(() => controller2.abort(), 8000);
+  try {
+    const res = await fetch(url, {
+      headers: { ...headers, Range: 'bytes=0-0' },
+      redirect: 'follow',
+      signal: controller2.signal,
+    });
+    const range = res.headers.get('content-range') ?? '';
+    const m = /\/(\d+)\s*$/.exec(range);
+    if (m) return Number(m[1]);
+    const len = Number(res.headers.get('content-length'));
+    if (res.ok && len > 0) return len;
+  } catch {
+    // ignore
+  } finally {
+    clearTimeout(timer2);
+  }
+  return null;
+}
+
+/**
+ * 采样少量分片推算整条流体积。
+ * 有分片大小时按「字节 / 秒」外推，否则退回按主列表 BANDWIDTH 估算。
+ */
+export async function estimateSize(
+  segments: PlanSegment[],
+  headers: Record<string, string>,
+  duration: number,
+  bandwidth: number,
+): Promise<number | null> {
+  if (segments.length && duration > 0) {
+    const picks = segments.length > 2 ? [segments[0], segments[Math.floor(segments.length / 2)]] : [segments[0]];
+    let bytes = 0;
+    let covered = 0;
+    for (const seg of picks) {
+      if (!(seg.duration > 0)) continue;
+      const size = await fetchSegmentSize(seg.url, headers);
+      if (size && size > 0) {
+        bytes += size;
+        covered += seg.duration;
+      }
+    }
+    if (bytes > 0 && covered > 0) return Math.round((bytes / covered) * duration);
+  }
+  if (bandwidth > 0 && duration > 0) return Math.round((bandwidth / 8) * duration);
+  return null;
+}
+
+export async function probeUrl(url: string, headers: Record<string, string>, opts: { skipSniff?: boolean } = {}): Promise<ProbeResult> {
+  if (opts.skipSniff && /\.m3u8(\?|$)/i.test(url)) return probeHls(url, headers);
   const contentType = await sniffContentType(url, headers);
   const looksHls = /\.m3u8(\?|$)/i.test(url) || /mpegurl|x-mpegurl/i.test(contentType);
 
@@ -295,16 +376,21 @@ async function probeHls(url: string, headers: Record<string, string>): Promise<P
     const top = master.variants[0];
     const media = await fetchPlaylist(top.url, headers);
     const info = parseMedia(media.text, media.finalUrl);
+    const duration = info.segments.reduce((s, x) => s + x.duration, 0);
+    const bytes = await estimateSize(info.segments, headers, duration, top.bandwidth);
     return {
       kind: 'hls',
       isMaster: true,
       variants: master.variants,
-      duration: info.segments.reduce((s, x) => s + x.duration, 0),
+      duration,
       segments: info.segments.length,
       encrypted: info.encrypted,
+      bytes,
     };
   }
   const info = parseMedia(first.text, first.finalUrl);
+  const duration = info.segments.reduce((s, x) => s + x.duration, 0);
+  const bytes = await estimateSize(info.segments, headers, duration, 0);
   return {
     kind: 'hls',
     isMaster: false,
@@ -317,9 +403,10 @@ async function probeHls(url: string, headers: Record<string, string>): Promise<P
         url: first.finalUrl,
       },
     ],
-    duration: info.segments.reduce((s, x) => s + x.duration, 0),
+    duration,
     segments: info.segments.length,
     encrypted: info.encrypted,
+    bytes,
   };
 }
 

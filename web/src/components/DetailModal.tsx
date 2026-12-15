@@ -271,6 +271,7 @@ export function DetailModal({
                               {probe.kind === 'hls' ? (
                                 <span>
                                   HLS · {probe.segments} 个分片 · {formatDuration(probe.duration)}
+                  {probe.bytes ? ` · ≈${humanBytes(probe.bytes)}` : ''}
                                   {probe.encrypted ? ' · AES-128' : ''}
                                 </span>
                               ) : (

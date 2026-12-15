@@ -74,6 +74,8 @@ export interface ProbeResult {
   duration: number | null;
   segments: number;
   encrypted: boolean;
+  /** 估算的整条流体积（字节），无法推算时为 null */
+  bytes?: number | null;
 }
 
 export type TaskStatus = 'queued' | 'downloading' | 'paused' | 'merging' | 'completed' | 'error';
@@ -210,4 +212,20 @@ export interface CreateTaskInput {  url: string;
   variantIndex?: number;
   outputFormat?: 'mp4' | 'ts';
   keepParts?: boolean;
+}
+/** 搜索结果卡片用的轻量媒体信息（清晰度 / 体积） */
+export interface MediaMeta {
+  ok: boolean;
+  /** 归一化清晰度，如 1080P */
+  quality: string;
+  /** 原始分辨率串，如 1920x1080 */
+  resolution: string;
+  /** 估算体积（字节） */
+  sizeBytes: number | null;
+  /** 体积是否为估算值 */
+  estimated: boolean;
+  duration: number | null;
+  segments: number;
+  encrypted: boolean;
+  error?: string;
 }

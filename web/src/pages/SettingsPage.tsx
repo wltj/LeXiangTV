@@ -206,7 +206,7 @@ export function SettingsPage() {
       const sources = d.sources
         .map((s) => ({ ...s, name: s.name.trim(), url: s.url.trim() }))
         .filter((s) => s.url);
-      await save({
+      const saved = await save({
         sources,
         defaultRoot: d.defaultRoot,
         defaultSubdir: d.defaultSubdir,
@@ -216,6 +216,15 @@ export function SettingsPage() {
         outputFormat: d.outputFormat,
         userAgent: d.userAgent,
       });
+      // 保存后核对服务器实际生效值，防止网关/服务端把目录丢弃却提示成功
+      if (!saved || typeof saved.defaultRoot !== 'string') {
+        throw new Error('服务器返回异常，设置可能未保存');
+      }
+      if (saved.defaultRoot !== d.defaultRoot || (saved.defaultSubdir ?? '') !== (d.defaultSubdir ?? '')) {
+        throw new Error(
+          `默认保存目录未生效，服务器当前为：${[saved.defaultRoot, saved.defaultSubdir].filter(Boolean).join(' / ')}`,
+        );
+      }
       setDirty(false);
       toast.success('设置已保存');
     } catch (e) {
